@@ -7,9 +7,6 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 
 def get_tokenizer() -> AutoTokenizer:
-    # Qwen3's tokenizer has a much larger, more capable vocabulary than GPT-2
-    # (151,669 tokens vs 50,257). All models and eval scripts go through here,
-    # so the vocab used at train time and at eval time stays identical.
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -32,7 +29,6 @@ def download_dataset(
 
     print(f"Checking for dataset {repo_id}...")
 
-    # Ensure files are on disk at a distinct location
     snapshot_download(
         repo_id,
         repo_type="dataset",
@@ -60,7 +56,7 @@ def create_datasets(
         repo_id=hf_dataset_name,
     )
 
-    # load datasets from parquet files
+    # Parquet files
     dataset_format = "parquet"
     train_dataset = load_dataset(
         "parquet",
@@ -95,9 +91,7 @@ def create_datasets(
         tokenize, batched=True, remove_columns=val_dataset.column_names
     )
 
-    # Pack documents into fixed-length blocks. Padding wastes tokens, pollutes
-    # bidirectional attention with pad embeddings, and makes torch.compile
-    # recompile for variable shapes.
+    # Pack documents into fixed-length blocks
     eos_id = tokenizer.eos_token_id
 
     def pack(examples):
