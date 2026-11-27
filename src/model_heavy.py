@@ -58,14 +58,16 @@ class BlockDiffusionAttention(nn.Module):
                 .view(B, total_L, self.num_heads, self.head_dim)
                 .transpose(1, 2)
             )
-            mask = self.create_vectorized_mask(total_L, total_L, x.device)
+            # Full bidirectional attention needs no mask; letting SDPA use a
+            # flash kernel avoids materialising a B*H*L^2 all-ones mask.
+            attn_mask = None
         else:
             q = self.q_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
             k = self.k_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
             v = self.v_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
-            mask = torch.tril(torch.ones(L, L, device=x.device, dtype=torch.bool))
+            causal = torch.tril(torch.ones(L, L, device=x.device, dtype=torch.bool))
+            attn_mask = causal.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, -1, -1)
 
-        attn_mask = mask.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, -1, -1)
         out = torch.nn.functional.scaled_dot_product_attention(
             q,
             k,
@@ -89,15 +91,15 @@ class RecursiveProcessing(nn.Module):
         self.agg = nn.Linear(hidden_size * 2, hidden_size)
         self.ln = nn.LayerNorm(hidden_size)
         self.time_gate = nn.Linear(hidden_size, hidden_size)
-        self.alpha = nn.Parameter(torch.ones(1) * 6.0)
-        self.beta = nn.Parameter(torch.ones(1) * -2.0)
+        # sigmoid(-2) ~ 0.119 (then halved by the time gate) neutered the branch.
+        self.beta = nn.Parameter(torch.zeros(1))
 
     def forward(self, x, context, t_emb: Optional[torch.Tensor] = None):
         res = x
         beta_mod = 1.0
         if t_emb is not None:
-            gate_mod = torch.sigmoid(self.time_gate(t_emb)).unsqueeze(1)
-            beta_mod = gate_mod
+            # sigmoid(0) ~ 0.5 would halve the branch gain again at init.
+            beta_mod = 2.0 * torch.sigmoid(self.time_gate(t_emb)).unsqueeze(1)
 
         for _ in range(self.depth):
             x_norm = self.ln(x)
@@ -107,8 +109,9 @@ class RecursiveProcessing(nn.Module):
 
         beta = torch.sigmoid(self.beta) * beta_mod
 
-        # Standard residual for more direct gradient flow, follow with norm later
-        return (res + beta * x) / (1.0 + beta)
+        # Normalize only the recurrent branch, not the accumulated residual.
+        branch = self.ln(x)
+        return (res + beta * branch) / (1.0 + beta)
 
 
 class TransformerLayer(nn.Module):
@@ -161,6 +164,7 @@ class Crux(nn.Module):
         snr_max: float = 9.0,
         use_mask_token: bool = False,
         recursive_depth: int = 4,
+        num_middle_loops: int = 8,  # unused: Heavy has no outer loop
         gradient_checkpointing: bool = False,
     ):
         super().__init__()
@@ -308,7 +312,7 @@ class Crux(nn.Module):
         emb = timesteps[:, None] * emb[None, :]
         return torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
 
-    def forward(
+    def backbone(
         self, input_ids: torch.Tensor, timesteps: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         B, L = input_ids.shape
@@ -336,17 +340,25 @@ class Crux(nn.Module):
                     context[:, 4:],
                     t_emb=t_emb if timesteps is not None else None,
                 )
-                x = torch.cat([x[:, :4], processed_recursive], dim=1)
-                context = x.clone()
+                x = torch.cat(
+                    [x[:, :4], self.recursive_norm(processed_recursive)], dim=1
+                )
+                # Keep the context stream independent of x.
 
         x = x[:, 4:]  # Remove sinks
         x = self.output_norm(x)
         x = self.diffusion_head(x)
 
         # Residual adapter with smaller contribution
-        x = x + 0.1 * self.adapter(x)  # Scale down adapter contribution
-        # Weight tying
-        return nn.functional.linear(x, self.token_embedding.weight[: self.vocab_size])
+        x = x + 0.1 * self.adapter(x)
+
+        return x
+
+    def forward(self, input_ids, timesteps=None):
+        hidden = self.backbone(input_ids, timesteps)
+        return nn.functional.linear(
+            hidden, self.token_embedding.weight[: self.vocab_size]
+        )
 
     def get_colbert_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         B, L = input_ids.shape
@@ -365,7 +377,6 @@ class Crux(nn.Module):
                 x = torch.cat(
                     [x[:, :4], self.recursive_norm(processed_recursive)], dim=1
                 )
-                context = x.clone()
 
         embs = self.colbert_head(x[:, 4:])
         return torch.nn.functional.normalize(embs, p=2, dim=-1)
@@ -385,11 +396,18 @@ class Crux(nn.Module):
             mask = torch.bernoulli(mask_prob.expand(B, L)).bool()
             noisy_ids = torch.where(mask, random_tokens, clean_ids)
 
-        logits = self(noisy_ids, timesteps)
-        loss = nn.functional.cross_entropy(
-            logits.view(-1, self.vocab_size), clean_ids.view(-1), label_smoothing=0.1
+        hidden = self.backbone(noisy_ids, timesteps)
+        logits = nn.functional.linear(
+            hidden, self.token_embedding.weight[: self.vocab_size]
         )
-        return loss
+        # Supervise every position. Clean positions carry the identity-copy
+        # signal that teaches the stack to preserve information; masked
+        # positions then learn to reconstruct from that preserved context.
+        return nn.functional.cross_entropy(
+            logits.reshape(-1, self.vocab_size),
+            clean_ids.reshape(-1),
+            label_smoothing=0.05,
+        )
 
 
 if __name__ == "__main__":
