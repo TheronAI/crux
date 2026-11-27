@@ -7,9 +7,12 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 
 def get_tokenizer() -> AutoTokenizer:
-    # This works, it's established, you can change it here anytime if needed
-    tokenizer = AutoTokenizer.from_pretrained("gpt2")
-    tokenizer.pad_token = tokenizer.eos_token
+    # Qwen3's tokenizer has a much larger, more capable vocabulary than GPT-2
+    # (151,669 tokens vs 50,257). All models and eval scripts go through here,
+    # so the vocab used at train time and at eval time stays identical.
+    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
     return tokenizer
 
 
@@ -21,6 +24,11 @@ def download_dataset(
 
     os.makedirs(target_dir, exist_ok=True)
     os.makedirs(cache_dir, exist_ok=True)
+
+    existing = list(target_dir.rglob("*.parquet"))
+    if existing:
+        print(f"Dataset already present at {target_dir} ({len(existing)} parquet files)")
+        return target_dir
 
     print(f"Checking for dataset {repo_id}...")
 
@@ -87,6 +95,38 @@ def create_datasets(
         tokenize, batched=True, remove_columns=val_dataset.column_names
     )
 
+    # Pack documents into fixed-length blocks. Padding wastes tokens, pollutes
+    # bidirectional attention with pad embeddings, and makes torch.compile
+    # recompile for variable shapes.
+    eos_id = tokenizer.eos_token_id
+
+    def pack(examples):
+        flat = []
+        for ids in examples["input_ids"]:
+            flat.extend(ids)
+            flat.append(eos_id)
+        n_blocks = len(flat) // seq_len
+        return {
+            "input_ids": [
+                flat[i * seq_len : (i + 1) * seq_len] for i in range(n_blocks)
+            ]
+        }
+
+    train_dataset = train_dataset.map(
+        pack,
+        batched=True,
+        batch_size=1000,
+        remove_columns=train_dataset.column_names,
+        desc="Packing train documents",
+    )
+    val_dataset = val_dataset.map(
+        pack,
+        batched=True,
+        batch_size=1000,
+        remove_columns=val_dataset.column_names,
+        desc="Packing validation documents",
+    )
+
     return train_dataset, val_dataset
 
 
@@ -107,7 +147,7 @@ def create_dataloader(
         num_replicas=num_replicas,
         rank=rank,
         shuffle=shuffle,
-        drop_last=False,
+        drop_last=True,
     )
 
     return DataLoader(
@@ -116,5 +156,6 @@ def create_dataloader(
         sampler=sampler,
         num_workers=4,
         pin_memory=True,
+        persistent_workers=True,
         collate_fn=collator,
     )
