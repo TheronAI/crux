@@ -2,7 +2,6 @@ import os
 import json
 import yaml
 import torch
-import wandb
 import argparse
 import numpy as np
 import torch.distributed as dist
@@ -13,7 +12,22 @@ from typing import Optional
 from torch.optim.lr_scheduler import _LRScheduler
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from model import Crux, CautiousWeightDecay
+try:
+    import wandb
+except ImportError:
+    class _NoWandB:
+        def init(self, *args, **kwargs):
+            pass
+
+        def log(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    wandb = _NoWandB()
+
+from model import CautiousWeightDecay
 from data import get_tokenizer, create_datasets, create_dataloader
 from utils import save_checkpoint, load_checkpoint, set_seeds, count_params
 
@@ -55,7 +69,8 @@ class MuonCompositeOptimizer:
             if p.ndim >= 2 and any(
                 k in name
                 for k in [
-                    "layers",
+                    "layer",   # layers.N, entry_layer, exit_layer
+                    "middle",  # shared_middle (Light's looped core)
                     "recursive",
                     "diffusion_head",
                     "adapter",
@@ -87,18 +102,22 @@ class MuonCompositeOptimizer:
         )
 
         self.cautious_wd = CautiousWeightDecay(weight_decay=weight_decay)
+
+        self.wd_params = [
+            p
+            for name, p in model.named_parameters()
+            if p.ndim >= 2 and "token_embedding" not in name
+        ]
         self.param_groups = self.adamw_optim_util.param_groups + [
             {"params": muon_params, "lr": lr}
         ]
+        print(
+            f"[optimizer] Muon matrices: {len(muon_params)} @ lr={lr}; "
+            f"AdamW tensors: {len(adamw_params)} @ lr={lr_norm_bias}"
+        )
 
     def step(self, *args, **kwargs):
-        # store old weights for cautious WD track
-        old_params = {}
-        for p in self.muon_optimizer["params"]:
-            old_params[id(p)] = p.data.clone()
-        for group in self.adamw_optim_util.param_groups:
-            for p in group["params"]:
-                old_params[id(p)] = p.data.clone()
+        old_params = {id(p): p.data.clone() for p in self.wd_params}
 
         # step muon
         for i, p in enumerate(self.muon_optimizer["params"]):
@@ -119,19 +138,12 @@ class MuonCompositeOptimizer:
         self.adamw_optim_util.step()
         # cautious wd
         all_params, all_grads, all_updates = [], [], []
-        # combine params from both optimizers
-        for p in self.muon_optimizer["params"]:
+        
+        for p in self.wd_params:
             if p.grad is not None:
                 all_params.append(p)
                 all_grads.append(p.grad)
                 all_updates.append(p.data - old_params[id(p)])
-        for group in self.adamw_optim_util.param_groups:
-            for p in group["params"]:
-                if p.grad is not None:
-                    all_params.append(p)
-                    all_grads.append(p.grad)
-                    all_updates.append(p.data - old_params[id(p)])
-        # apply cautious wd to the combined params
         self.cautious_wd.apply(all_params, all_grads, all_updates, lr=self.lr_norm_bias)
 
     def zero_grad(self):
@@ -286,12 +298,19 @@ def train(
         log_dir.mkdir(exist_ok=True, parents=True)
 
     use_amp_training = use_amp and torch.cuda.is_available()
-    scaler = torch.amp.GradScaler(enabled=use_amp_training)
-    autocast_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    autocast_dtype = (
+        torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    )
+    
+    use_scaler = use_amp_training and autocast_dtype == torch.float16
+    scaler = torch.amp.GradScaler(enabled=use_scaler)
 
     if is_main_rank(rank):
         if use_amp_training:
-            print(f"\tUsing AMP with dtype: {autocast_dtype}")
+            print(
+                f"\tUsing AMP with dtype: {autocast_dtype} "
+                f"(GradScaler: {use_scaler})"
+            )
         print(f"\tGradient accumulation steps: {grad_accum_steps}")
         print(
             f"\tEffective batch size: {train_loader.batch_size * grad_accum_steps * world_size}"
@@ -303,6 +322,7 @@ def train(
     train_iter = iter(train_loader)
     loss_accum = 0.0
     micro_step = 0
+    best_val_loss = float("inf")
 
     pbar = tqdm(range(start_step, num_steps), desc="Training", disable=rank != 0)
 
@@ -322,14 +342,15 @@ def train(
         ):
             loss = model_to_call.diffusion_loss(input_ids) / grad_accum_steps
 
-        scaler.scale(loss).backward()
+        (scaler.scale(loss) if use_scaler else loss).backward()
         loss_accum += loss.item() * grad_accum_steps
         micro_step += 1
 
         # step only every grad_accum_steps
         if micro_step % grad_accum_steps == 0:
-            scaler.unscale_(optimizer.adamw_optim_util)
-            scaler.unscale_(optimizer.muon_optim_heavy)
+            if use_scaler:
+                scaler.unscale_(optimizer.adamw_optim_util)
+                scaler.unscale_(optimizer.muon_optim_heavy)
 
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
 
@@ -349,8 +370,11 @@ def train(
                     embed_norm = embed_norm**0.5
 
             # composite optimizer step
-            scaler.step(optimizer)
-            scaler.update()
+            if use_scaler:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
             scheduler.step()
             optimizer.zero_grad()
 
@@ -404,16 +428,18 @@ def train(
                 with open(log_dir / "metrics.jsonl", "a") as f:
                     f.write(json.dumps(val_entry) + "\n")
 
-            model.train()
+            # Keep only best checkpoint as per val loss
+            if is_main_rank(rank) and val_loss < best_val_loss:
+                best_val_loss = val_loss
+                save_checkpoint(
+                    model.module if isinstance(model, DDP) else model,
+                    optimizer,
+                    scheduler,
+                    step,
+                    Path(output_dir) / "best.pt",
+                )
 
-        if step % save_interval == 0 and step > 0:
-            if world_size > 1:
-                dist.barrier()
-            if is_main_rank(rank):
-                save_path = Path(output_dir) / f"checkpoint_{step}.pt"
-                # unwrap DDP model, then save
-                model_to_save = model.module if isinstance(model, DDP) else model
-                save_checkpoint(model_to_save, optimizer, scheduler, step, save_path)
+            model.train()
 
     if world_size > 1:
         dist.barrier()
@@ -441,6 +467,12 @@ def evaluate(
     # access underlying model if DDP-wrapped
     model_to_call = model.module if isinstance(model, DDP) else model
 
+    cpu_rng = torch.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+    torch.manual_seed(1234)
+    if cuda_rng is not None:
+        torch.cuda.manual_seed(1234)
+
     with torch.no_grad():
         for batch in tqdm(
             val_loader, desc="Evaluating", leave=False, disable=rank != 0
@@ -449,6 +481,10 @@ def evaluate(
             loss = model_to_call.diffusion_loss(input_ids)
             total_loss += loss.item() * input_ids.numel()
             total_tokens += input_ids.numel()
+
+    if cuda_rng is not None:
+        torch.cuda.set_rng_state(cuda_rng)
+    torch.set_rng_state(cpu_rng)
 
     if world_size > 1:
         # convert to tensors to go through distributed reduction
@@ -495,6 +531,13 @@ if __name__ == "__main__":
             return config[section][key]
         return None
 
+    parser.add_argument(
+        "--architecture",
+        type=str,
+        default=get_default("architecture", section="model") or "light",
+        choices=["light", "heavy", "ablation"],
+        help="Which CRUX variant to train (default: light)",
+    )
     parser.add_argument(
         "--data-path",
         type=str,
@@ -602,6 +645,12 @@ if __name__ == "__main__":
         type=int,
         default=get_default("recursive_depth", section="model") or 4,
         help="Depth of recursive processing (default: 4)",
+    )
+    parser.add_argument(
+        "--num-middle-loops",
+        type=int,
+        default=get_default("num_middle_loops", section="model") or 8,
+        help="Outer loop count of the Light model (default: 8)",
     )
     parser.add_argument(
         "--hidden-size",
@@ -713,11 +762,19 @@ if __name__ == "__main__":
 
     tokenizer = get_tokenizer()
 
+    if args.architecture == "light":
+        from model import Crux
+    elif args.architecture == "heavy":
+        from model_heavy import Crux
+    else:
+        from model_ablation import Crux
+
     model = Crux(
         vocab_size=len(tokenizer),
         max_seq_len=args.seq_len,
         use_mask_token=args.use_mask_token,
         recursive_depth=args.recursive_depth,
+        num_middle_loops=args.num_middle_loops,
         gradient_checkpointing=args.gradient_checkpointing,
         hidden_size=args.hidden_size,
         intermediate_size=args.intermediate_size,
@@ -780,7 +837,7 @@ if __name__ == "__main__":
 
     wandb.init(
         project="crux-diffusion-lm",
-        name="run-debug-001",
+        name=f"{args.architecture}-{Path(args.config).stem}",
         config={
             "model": "BlockDiffusionTransformer",
             "learning_rate": args.learning_rate,
