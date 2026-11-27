@@ -57,14 +57,14 @@ class BlockDiffusionAttention(nn.Module):
                 .view(B, total_L, self.num_heads, self.head_dim)
                 .transpose(1, 2)
             )
-            mask = self.create_vectorized_mask(total_L, total_L, x.device)
+            attn_mask = None
         else:
             q = self.q_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
             k = self.k_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
             v = self.v_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
-            mask = torch.tril(torch.ones(L, L, device=x.device, dtype=torch.bool))
+            causal = torch.tril(torch.ones(L, L, device=x.device, dtype=torch.bool))
+            attn_mask = causal.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, -1, -1)
 
-        attn_mask = mask.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, -1, -1)
         out = torch.nn.functional.scaled_dot_product_attention(
             q,
             k,
@@ -128,7 +128,8 @@ class Crux(nn.Module):
         snr_min: float = -9.0,
         snr_max: float = 9.0,
         use_mask_token: bool = False,
-        recursive_depth: int = 0,  # Disabled for ablation
+        recursive_depth: int = 0,   # Disabled for ablation
+        num_middle_loops: int = 8,  # unused: ablation has no loops
         gradient_checkpointing: bool = False,
     ):
         super().__init__()
@@ -246,7 +247,7 @@ class Crux(nn.Module):
         emb = timesteps[:, None] * emb[None, :]
         return torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
 
-    def forward(
+    def backbone(
         self, input_ids: torch.Tensor, timesteps: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         B, L = input_ids.shape
@@ -274,7 +275,13 @@ class Crux(nn.Module):
         x = self.output_norm(x)
         x = self.diffusion_head(x)
         x = x + 0.1 * self.adapter(x)
-        return nn.functional.linear(x, self.token_embedding.weight[: self.vocab_size])
+        return x
+
+    def forward(self, input_ids, timesteps=None):
+        hidden = self.backbone(input_ids, timesteps)
+        return nn.functional.linear(
+            hidden, self.token_embedding.weight[: self.vocab_size]
+        )
 
     def get_colbert_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         B, L = input_ids.shape
@@ -293,6 +300,7 @@ class Crux(nn.Module):
     def diffusion_loss(self, clean_ids: torch.Tensor) -> torch.Tensor:
         B, L = clean_ids.shape
         device = clean_ids.device
+
         timesteps = torch.randint(0, self.diffusion_steps, (B,), device=device)
         mask_prob = 1.0 - self.alphas_cumprod[timesteps].view(B, 1)
 
@@ -304,14 +312,21 @@ class Crux(nn.Module):
             mask = torch.bernoulli(mask_prob.expand(B, L)).bool()
             noisy_ids = torch.where(mask, random_tokens, clean_ids)
 
-        logits = self(noisy_ids, timesteps)
-        loss = nn.functional.cross_entropy(
-            logits.view(-1, self.vocab_size), clean_ids.view(-1), label_smoothing=0.1
+        hidden = self.backbone(noisy_ids, timesteps)
+        logits = nn.functional.linear(
+            hidden, self.token_embedding.weight[: self.vocab_size]
         )
-        return loss
+        # Supervise every position. Clean positions carry the identity-copy
+        # signal that teaches the stack to preserve information; masked
+        # positions then learn to reconstruct from that preserved context.
+        return nn.functional.cross_entropy(
+            logits.reshape(-1, self.vocab_size),
+            clean_ids.reshape(-1),
+            label_smoothing=0.05,
+        )
 
 
 if __name__ == "__main__":
-    model = Crux(vocab_size=50257)
+    model = Crux(vocab_size=32000)
     num_params = sum(p.numel() for p in model.parameters())
     print(f"Total ablation parameters: {num_params:,}")
