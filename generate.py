@@ -1,13 +1,13 @@
 import sys
-import argparse
 import torch
+import argparse
 
 from pathlib import Path
-from transformers import AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from model import Crux
+from data import get_tokenizer
 from utils import set_seeds
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -26,23 +26,26 @@ def generate(model, tokenizer, prompt, num_tokens=50, seed=42):
     seq_len = prompt_tokens.shape[1]
     target_len = seq_len + num_tokens
 
-    model_device = next(model.parameters()).device
-    input_device = model_device if model_device.type != "cpu" else device
-
-    if model_device != input_device:
-        model = model.to(input_device)
+    input_device = next(model.parameters()).device
+    target_len = min(target_len, model.positional_embedding.num_embeddings)
 
     print("\n#" * 70)
     print(f'\nPrompt: "{prompt}"')
     print(f"Device: {input_device}")
-    print(f"Generating: {num_tokens} tokens")
+    print(f"Generating: {target_len - seq_len} tokens")
     print(f"Target length: {target_len} tokens")
 
-    current_ids = torch.randint(0, model.vocab_size, (1, target_len), device=input_device)
+    if model.mask_token_id is not None:
+        current_ids = torch.full(
+            (1, target_len), model.mask_token_id, device=input_device, dtype=torch.long
+        )
+    else:
+        current_ids = torch.randint(
+            0, model.vocab_size, (1, target_len), device=input_device
+        )
+    
     current_ids[:, :seq_len] = prompt_tokens[0][:seq_len].to(input_device)
-
     T = model.diffusion_steps
-    alphas_cumprod = model.alphas_cumprod
 
     print("\n=" * 70)
     print("\n[DIFFUSION DENOISING]")
@@ -50,25 +53,20 @@ def generate(model, tokenizer, prompt, num_tokens=50, seed=42):
 
     first_block = True
     for t in reversed(range(T)):
-        noise_level = 1 - alphas_cumprod[t].item()
+        noise_level = 1 - model.alphas_cumprod[t].item()
 
         with torch.no_grad():
-            current_ids = current_ids.clone()
             timesteps = torch.full((1,), t, device=input_device, dtype=torch.long)
-
-            noise_ids = torch.randint(
-                0, model.vocab_size, (1, target_len), device=input_device
-            )
-            alpha = alphas_cumprod[t].item()
-            noisy_for_model = (alpha * current_ids + (1 - alpha) * noise_ids).long()
-
-            logits = model(noisy_for_model, timesteps)
-            probs = torch.softmax(logits, dim=-1)
-
-            next_token = torch.multinomial(
-                probs[:, seq_len : seq_len + 1].view(-1, model.vocab_size), 1
-            )
-            current_ids[:, seq_len] = next_token.item()
+            logits = model(current_ids, timesteps)
+            probs = torch.softmax(logits[:, seq_len:], dim=-1)
+            if t == 0:
+                next_tokens = torch.argmax(probs, dim=-1)
+            else:
+                next_tokens = torch.multinomial(
+                    probs.reshape(-1, model.vocab_size), 1
+                ).reshape(1, -1)
+            current_ids = torch.cat([current_ids[:, :seq_len], next_tokens], dim=1)
+            next_token = next_tokens[0, 0]
 
         if t % 4 == 0 or t == 0:
             progress = ((T - 1 - t) / (T - 1)) * 100
@@ -106,43 +104,6 @@ def generate(model, tokenizer, prompt, num_tokens=50, seed=42):
             sys.stdout.flush()
 
     print("=" * 70)
-    print("\n[AUTOREGRESSIVE EXTENSION]")
-
-    first_ext = True
-    for i in range(target_len - seq_len):
-        with torch.no_grad():
-            timesteps = torch.zeros((1,), device=input_device, dtype=torch.long)
-            logits = model(current_ids, timesteps)
-            probs = torch.softmax(logits, dim=-1)
-            next_token = torch.multinomial(
-                probs[:, seq_len + i : seq_len + i + 1].view(-1, model.vocab_size), 1
-            )
-            current_ids[:, seq_len + i] = next_token.item()
-
-        if i % 5 == 0 or i == target_len - seq_len - 1:
-            progress = (i + 1) / (target_len - seq_len) * 100
-            bar_len = 30
-            filled = int(bar_len * progress / 100)
-            bar = "█" * filled + "░" * (bar_len - filled)
-
-            partial_output = tokenizer.decode(current_ids[0], skip_special_tokens=True)
-
-            if not first_ext:
-                move_cursor(3)
-            first_ext = False
-
-            sys.stdout.write(
-                "\r\033[K"
-                + f"┌─ {i + 1:2d}/{target_len - seq_len} ─┤ {bar} {progress:5.1f}%\n"
-            )
-            sys.stdout.write("\r\033[K" + f"│ {partial_output[-60:]:<60} │\n")
-            sys.stdout.write(
-                "\r\033[K"
-                + "└──────────────────────────────────────────────────────────────┘\n"
-            )
-            sys.stdout.flush()
-
-    print("#" * 70)
 
     final_text = tokenizer.decode(current_ids[0], skip_special_tokens=True)
 
@@ -165,9 +126,10 @@ def main():
     args = parser.parse_args()
 
     prompt = " ".join(args.prompt)
-
+    print("Loading tokenizer...")
+    tokenizer = get_tokenizer()
     print("\nLoading CRUX model...")
-    model = Crux(vocab_size=50257, max_seq_len=512)
+    model = None
 
     if args.checkpoint:
         checkpoint_path = Path(args.checkpoint)
@@ -175,26 +137,57 @@ def main():
             checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
             cleaned_state_dict = {}
             state_dict = checkpoint["model_state_dict"]
-            for k, v in state_dict.items():
-                if k.startswith('_orig_mod.'): # torch.compile residual
-                    name = k[10:]
-                    cleaned_state_dict[name] = v
-                else:
-                    cleaned_state_dict[k] = v
             
-            model.load_state_dict(cleaned_state_dict)
+            for k, v in state_dict.items():
+                if k.startswith("_orig_mod."):
+                    k = k[10:]
+                elif k.startswith("module."):
+                    k = k[7:]
+                cleaned_state_dict[k] = v
+
+            vocab_size = len(tokenizer)
+            vocab_rows = cleaned_state_dict["token_embedding.weight"].shape[0]
+            if vocab_rows < vocab_size:
+                raise SystemExit(
+                    "Checkpoint embedding "
+                    f"({vocab_rows} rows) is smaller than the Qwen3 vocabulary "
+                    f"({vocab_size} tokens): it was trained with a different "
+                    "tokenizer. Retrain with the current tokenizer."
+                )
+            use_mask_token = vocab_rows > vocab_size
+            
+            diffusion_steps = cleaned_state_dict["alphas_cumprod"].shape[0]
+            model = Crux(
+                vocab_size=vocab_size,
+                max_seq_len=512,
+                diffusion_steps=diffusion_steps,
+                use_mask_token=use_mask_token,
+            )
+
+            model_keys = set(model.state_dict().keys())
+            cleaned_state_dict = {
+                k: v for k, v in cleaned_state_dict.items() if k in model_keys
+            }
+            
+            result = model.load_state_dict(cleaned_state_dict, strict=False)
+            if result.missing_keys or result.unexpected_keys:
+                print(
+                    f"  (key mismatches: missing={result.missing_keys[:5]}, "
+                    f"unexpected={result.unexpected_keys[:5]})"
+                )
             print(f"Loaded checkpoint from {checkpoint_path}")
         else:
             print(f"Warning: Checkpoint not found at {checkpoint_path}")
-            print("Using untrained model")
-    else:
-        print("No checkpoint specified, using untrained model")
+
+    if model is None:
+        print("Using untrained model")
+        model = Crux(
+            vocab_size=len(tokenizer), max_seq_len=512,
+            diffusion_steps=32, use_mask_token=True,
+        )
 
     model = model.to(device)
     model.eval()
-
-    print("Loading tokenizer...")
-    tokenizer = AutoTokenizer.from_pretrained("gpt2")
 
     print("\nModel:")
     print(f"\tVocab: {model.vocab_size}, Steps: {model.diffusion_steps}")
