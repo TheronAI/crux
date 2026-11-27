@@ -4,7 +4,6 @@ import argparse
 
 from pathlib import Path
 from lm_eval.api.model import LM
-from transformers import AutoTokenizer
 from lm_eval import utils, simple_evaluate
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
@@ -21,9 +20,8 @@ class CruxHFLM(LM):
         self.tokenizer = tokenizer
         self.device = device
         self.batch_size = 1
-
-        # Match training dtype
         self.dtype = torch.float32
+
         if torch.cuda.is_available():
             if torch.cuda.is_bf16_supported():
                 self.dtype = torch.bfloat16
@@ -47,6 +45,53 @@ class CruxHFLM(LM):
     def max_length(self):
         return 512
 
+    def _masked_loglikelihood(self, ctx_enc, cont_enc):
+        if len(cont_enc) == 0:
+            return 0.0
+        
+        cont_enc = cont_enc[: self.max_length - 1]
+        full_enc = ctx_enc + cont_enc
+        
+        if len(full_enc) > self.max_length:
+            full_enc = full_enc[-self.max_length :]
+            ctx_enc = full_enc[: -len(cont_enc)]
+
+        start = len(ctx_enc)
+        ids = torch.tensor([full_enc], device=self.device)
+        noisy = ids.clone()
+        mask_id = getattr(self.model, "mask_token_id", None)
+        
+        if mask_id is not None:
+            noisy[0, start:] = mask_id
+        else:
+            g = torch.Generator(device=self.device).manual_seed(
+                (sum(ctx_enc) * 7919 + 12345) % (2**31 - 1)
+            )
+            noisy[0, start:] = torch.randint(
+                0,
+                self.model.vocab_size,
+                (len(cont_enc),),
+                generator=g,
+                device=self.device,
+            )
+
+        # mid timestep inside range training now samples from
+        # mask level close to 'clean context + masked span'
+        t = max(1, int(0.42 * (self.diffusion_steps - 1)))
+        timesteps = torch.full((1,), t, device=self.device, dtype=torch.long)
+        with torch.no_grad():
+            hidden = self.model.backbone(noisy, timesteps)
+            span = hidden[:, start : start + len(cont_enc), :].reshape(
+                -1, hidden.size(-1)
+            )
+            logits = torch.nn.functional.linear(
+                span, self.model.token_embedding.weight[: self.model.vocab_size]
+            )
+            log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
+            targets = ids[:, start : start + len(cont_enc)].reshape(-1, 1)
+            selected = torch.gather(log_probs, 1, targets).squeeze(1)
+        return selected.sum().item()
+
     def loglikelihood(self, requests):
         res = []
         self.model.eval()
@@ -55,46 +100,7 @@ class CruxHFLM(LM):
             context, continuation = instance.args
             ctx_enc = self.tokenizer.encode(context, add_special_tokens=False)
             cont_enc = self.tokenizer.encode(continuation, add_special_tokens=False)
-
-            if len(cont_enc) == 0:
-                # Empty continuation has log-likelihood 0
-                res.append((0.0, False))
-                continue
-
-            # Create full sequence
-            full_enc = ctx_enc + cont_enc
-            if len(full_enc) > self.max_length:
-                full_enc = full_enc[-self.max_length :]
-                ctx_enc = full_enc[: -len(cont_enc)]
-
-            tokens = torch.tensor([full_enc], device=self.device)
-
-            with torch.no_grad():
-                timesteps = torch.zeros(1, device=self.device, dtype=torch.long)
-                logits = self.model(tokens, timesteps)
-                log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
-
-                # Align logits: logits[i] predicts token[i+1]
-                # For continuation starting at position len(ctx_enc):
-                # We need logits from positions [len(ctx_enc)-1 : len(ctx_enc)+len(cont_enc)-1]
-                start_idx = len(ctx_enc) - 1
-                end_idx = start_idx + len(cont_enc)
-
-                # Enforce bounds
-                if start_idx < 0 or end_idx > len(full_enc):
-                    res.append((float("-inf"), False))
-                    continue
-
-                logits_cont = log_probs[:, start_idx:end_idx, :]
-                cont_tokens = torch.tensor([cont_enc], device=self.device)
-
-                selected_log_probs = torch.gather(
-                    logits_cont, 2, cont_tokens.unsqueeze(-1)
-                ).squeeze(-1)
-
-                log_likelihood = selected_log_probs.sum().item()
-
-            res.append((log_likelihood, False))
+            res.append((self._masked_loglikelihood(ctx_enc, cont_enc), False))
 
         return res
 
@@ -106,35 +112,13 @@ class CruxHFLM(LM):
             # Rolling uses (context,) tuples, not (context, continuation)
             (string,) = instance.args
             enc = self.tokenizer.encode(string, add_special_tokens=False)
-
-            if len(enc) == 0:
+            enc = enc[: self.max_length]
+            if len(enc) < 2:
                 res.append((0.0, False))
                 continue
 
-            # Truncate if needed
-            if len(enc) > self.max_length:
-                enc = enc[: self.max_length]
-
-            tokens = torch.tensor([enc], device=self.device)
-
-            with torch.no_grad():
-                # Get predictions at t=0
-                timesteps = torch.zeros(1, device=self.device, dtype=torch.long)
-                logits = self.model(tokens, timesteps)
-                log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
-
-                # Compute log-likelihood for all tokens except the first
-                # (first token has no preceding context to predict from)
-                target_tokens = tokens[:, 1:]  # Tokens to predict
-                pred_log_probs = log_probs[:, :-1, :]  # Predictions for those tokens
-
-                selected_log_probs = torch.gather(
-                    pred_log_probs, 2, target_tokens.unsqueeze(-1)
-                ).squeeze(-1)
-
-                log_likelihood = selected_log_probs.sum().item()
-
-            res.append((log_likelihood, False))
+            # First token is clean context, rest are masked
+            res.append((self._masked_loglikelihood(enc[:1], enc[1:]), False))
 
         return res
 
@@ -166,20 +150,21 @@ class CruxHFLM(LM):
         return res
 
     def _generate(self, context_ids, max_tokens=100):
-        # Generate tokens using diffusion denoising + autoregressive extension
         self.model.eval()
         with torch.no_grad():
             B, context_len = context_ids.shape
-
-            current_ids = torch.cat(
-                [
-                    context_ids,
-                    torch.randint(
-                        0, self.model.vocab_size, (B, max_tokens), device=self.device
-                    ),
-                ],
-                dim=1,
-            )
+            mask_id = getattr(self.model, "mask_token_id", None)
+            if mask_id is not None:
+                init = torch.full(
+                    (B, max_tokens), mask_id, device=self.device, dtype=torch.long
+                )
+            else:
+                g = torch.Generator(device=self.device).manual_seed(42)
+                init = torch.randint(
+                    0, self.model.vocab_size, (B, max_tokens), generator=g,
+                    device=self.device,
+                )
+            current_ids = torch.cat([context_ids, init], dim=1)
 
             for t in reversed(range(self.diffusion_steps)):
                 timesteps = torch.full((B,), t, device=self.device, dtype=torch.long)
@@ -298,6 +283,11 @@ def parse_args():
         default=get_default("recursive_depth", section="model", default=4),
     )
     parser.add_argument(
+        "--num-middle-loops",
+        type=int,
+        default=get_default("num_middle_loops", section="model", default=8),
+    )
+    parser.add_argument(
         "--use-mask-token",
         action="store_true",
         default=get_default("use_mask_token", section="model", default=False),
@@ -395,6 +385,7 @@ def main():
         num_heads=args.num_heads,
         diffusion_steps=args.diffusion_steps,
         recursive_depth=args.recursive_depth,
+        num_middle_loops=args.num_middle_loops,
         use_mask_token=args.use_mask_token,
         dropout=0.0,
         snr_min=args.snr_min,
@@ -410,6 +401,14 @@ def main():
             cleaned_state_dict[k[7:]] = v
         else:
             cleaned_state_dict[k] = v
+
+    model_keys = set(model.state_dict().keys())
+    stale = {k: v for k, v in cleaned_state_dict.items() if k not in model_keys}
+    if stale:
+        print(f"\tIgnoring {len(stale)} stale checkpoint key(s): {list(stale)[:5]}")
+        cleaned_state_dict = {
+            k: v for k, v in cleaned_state_dict.items() if k in model_keys
+        }
 
     try:
         model.load_state_dict(cleaned_state_dict, strict=True)
