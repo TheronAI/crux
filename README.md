@@ -47,7 +47,7 @@ cd crux
 pip install -r requirements.txt
 ```
 
-Training downloads the Qwen3-8B tokenizer and the MiniPile Density parquet data on first run, and defaults to CUDA. `wandb` logging is optional: it activates when `wandb` is installed and is a no-op otherwise.
+Training downloads the Qwen3-8B tokenizer and the MiniPile Density parquet data on first run, and defaults to CUDA. Each run writes `metrics.jsonl`, `train_loss.png`, and `val_loss.png` into its own output directory.
 
 ### Training
 
