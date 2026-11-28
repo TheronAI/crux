@@ -1,17 +1,17 @@
 # CRUX: Nested Recursive Discrete Diffusion
 
-CRUX is a parameter-efficient (27M params) Looped text generation Transformer using Discrete Diffusion. It utilizes nested weight sharing where an outer loop of shared transformer layers contains an inner loop of gated recursive processing. 
+CRUX is a parameter-efficient looped text generation Transformer using Discrete Diffusion. It utilizes nested weight sharing where an outer loop of shared transformer layers contains an inner loop of gated recursive processing. With the Qwen3-8B tokenizer used by the current code, CRUX-Light has ~66M total parameters (~7.9M excluding the tied token embedding) and CRUX-Heavy ~75M (~16.2M non-embedding).
 
-Two versions of CRUX were built: The CRUX-Heavy only uses the inner loop and disables outer weight sharing (36M params), while CRUX-Light uses the nested loop structure (27M params). CRUX-Light attains the same performance as CRUX-Heavy, but with ~23% fewer weights.
+Two versions of CRUX were built, plus a parameter-matched ablation (4 plain layers, no recursion): The CRUX-Heavy only uses the inner loop and disables outer weight sharing, while CRUX-Light uses the nested loop structure. In the 0.0.2 training runs, CRUX-Light attained the same validation loss as CRUX-Heavy (see `results/`) with ~51% fewer backbone weights.
 
 ## Key Innovations (Light)
 
 - **Looped Sandwich Architecture**: Features distinct "Entry" and "Exit" layers surrounding a core "Shared Middle" block that is executed 8 times per forward pass.
 - **Nested Gated Recursion**: Each shared middle block itself contains an internal 4-step recursive loop, providing further computational depth (32 effective refinement steps) with minimal parameter overhead.
-- **Discrete Diffusion Training**: Predicts clean tokens from masked/noisy states using an SNR-based schedule, providing a fast, non-autoregressive generation alternative.
-- **Optimization**: Integrates Muon with Cautious Weight Decay for stable training.
+- **Discrete Diffusion Training**: Predicts clean tokens from masked/noisy states using an SNR-based schedule (32 steps, SNR -8 to 8), with a dedicated mask token and every token position supervised (label smoothing 0.05).
+- **Optimization**: Integrates Muon with Cautious Weight Decay for stable training, with cosine learning-rate warmup and decay, AMP (bf16 where supported), optional `torch.compile` and gradient checkpointing, and optional multi-GPU training via `torchrun`.
 
-| Feature              | 36M "Heavy" Model<br>(model_heavy.py)                                                                        | 27M "Light" Model (model.py)                                                                                                         |
+| Feature              | ~75M "Heavy" Model<br>(model_heavy.py)                                                                        | ~66M "Light" Model (model.py)                                                                                                         |
 | -------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | **Global Structure** | 10 unique, sequential Transformer layers                                                                     | Three distinct stages: Entry, Shared Middle, and Exit                                                                                |
 | **Weight Sharing**   | None in Transformer layers, only the internal Recursive Processing block is sharing with itself by recursion | Shared Middle layer is reused 8 times per forward pass                                                                               |
@@ -47,27 +47,57 @@ cd crux
 pip install -r requirements.txt
 ```
 
+Training downloads the Qwen3-8B tokenizer and the MiniPile Density parquet data on first run, and defaults to CUDA. `wandb` logging is optional: it activates when `wandb` is installed and is a no-op otherwise.
+
 ### Training
 
-CRUX can be trained with "micro-datasets" to study scaling efficiency:
+Run the Light model with the defaults in `config.yaml` (MiniPile Density Tiny, 512-token packed blocks, 100k steps, batch size 8 with 32 gradient-accumulation steps):
+
+```bash
+python src/train.py
+```
+
+Select another variant with `--config` (`config.yaml`, `config_heavy.yaml`, or `config_ablation.yaml`):
+
+```bash
+python src/train.py --config config_heavy.yaml
+```
+
+CRUX can also be trained with the smaller "pico" micro-dataset to study scaling efficiency:
 
 ```bash
 python src/train.py \
+    --data-path data/MiniPile_DensityPico \
     --dataset Marcus2112/minipile_density-proportioned_pico \
     --num-steps 62500 \
     --batch-size 16 \
     --recursive-depth 4
 ```
 
-Alternatively run `python src/train.py`, which will apply the `config.yaml`.
+Resume a run or train on multiple GPUs:
+
+```bash
+python src/train.py --resume-from results/light/best.pt
+torchrun --nproc_per_node=2 src/train.py
+```
+
+### Benchmarking
+
+Evaluate a trained checkpoint with `lm-eval`:
+
+```bash
+python bench.py --checkpoint results/light/best.pt --tasks arc_easy,hellaswag,winogrande --limit 100
+```
 
 ### Inference
 
 Generate text with real-time denoising visualization:
 
 ```bash
-python generate.py "My name is" --num-tokens 5
+python generate.py "My name is" --checkpoint results/light/best.pt --num-tokens 5
 ```
+
+Omitting `--checkpoint` uses an untrained model. The diffusion-step count and mask-token setting are inferred from the checkpoint.
 
 ## Context & References
 
