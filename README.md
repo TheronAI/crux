@@ -17,7 +17,7 @@ flowchart TB
         subgraph Inner["Nested Recursion (6x)"]
             direction TB
             R_In["Gated Transform"] --> R_Loop["Recurrent Refinement"]
-            R_Loop -- "Next step" --> R_In
+            R_Loop --> R_In
         end
 
         SharedLayer --> R_In
