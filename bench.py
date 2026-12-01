@@ -1,24 +1,39 @@
 import sys
+import json
+import yaml
 import torch
 import argparse
 
+from tqdm import tqdm
 from pathlib import Path
+from utils import set_seeds
 from lm_eval.api.model import LM
 from lm_eval import utils, simple_evaluate
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
-from utils import set_seeds
-from tqdm import tqdm
+from eval_diffusion import (
+    ar_loglikelihood,
+    diffusion_metrics,
+    make_diffusion_table,
+    cloze_probe,
+    make_cloze_table,
+)
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
+def json_default(o):
+    handler = getattr(utils, "handle_non_serializable", None)
+    return handler(o) if handler else str(o)
+
 
 class CruxHFLM(LM):
-    def __init__(self, model, tokenizer, diffusion_steps=32):
+    def __init__(self, model, tokenizer, diffusion_steps=32, scoring="diffusion"):
+        super().__init__()
         self.model = model
         self.tokenizer = tokenizer
-        self.device = device
+        self._device = device
+        self.scoring = scoring
         self.batch_size = 1
         self.dtype = torch.float32
 
@@ -75,10 +90,9 @@ class CruxHFLM(LM):
                 device=self.device,
             )
 
-        # mid timestep inside range training now samples from
-        # mask level close to 'clean context + masked span'
         t = max(1, int(0.42 * (self.diffusion_steps - 1)))
         timesteps = torch.full((1,), t, device=self.device, dtype=torch.long)
+       
         with torch.no_grad():
             hidden = self.model.backbone(noisy, timesteps)
             span = hidden[:, start : start + len(cont_enc), :].reshape(
@@ -90,18 +104,26 @@ class CruxHFLM(LM):
             log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
             targets = ids[:, start : start + len(cont_enc)].reshape(-1, 1)
             selected = torch.gather(log_probs, 1, targets).squeeze(1)
-        return selected.sum().item()
+            greedy = bool((logits.argmax(-1) == targets.squeeze(1)).all())
+        return selected.sum().item(), greedy
 
     def loglikelihood(self, requests):
         res = []
         self.model.eval()
-
         for instance in tqdm(requests, desc="Loglikelihood", leave=False):
             context, continuation = instance.args
             ctx_enc = self.tokenizer.encode(context, add_special_tokens=False)
             cont_enc = self.tokenizer.encode(continuation, add_special_tokens=False)
-            res.append((self._masked_loglikelihood(ctx_enc, cont_enc), False))
-
+            if self.scoring == "autoregressive":
+                score, greedy = ar_loglikelihood(
+                    self.model,
+                    ctx_enc,
+                    cont_enc,
+                    bos_token_id=self.tokenizer.eos_token_id or 0,
+                )
+            else:
+                score, greedy = self._masked_loglikelihood(ctx_enc, cont_enc)
+            res.append((score, greedy))
         return res
 
     def loglikelihood_rolling(self, requests):
@@ -109,17 +131,13 @@ class CruxHFLM(LM):
         self.model.eval()
 
         for instance in tqdm(requests, desc="Rolling Loglikelihood", leave=False):
-            # Rolling uses (context,) tuples, not (context, continuation)
             (string,) = instance.args
             enc = self.tokenizer.encode(string, add_special_tokens=False)
             enc = enc[: self.max_length]
             if len(enc) < 2:
                 res.append((0.0, False))
                 continue
-
-            # First token is clean context, rest are masked
-            res.append((self._masked_loglikelihood(enc[:1], enc[1:]), False))
-
+            res.append(self._masked_loglikelihood(enc[:1], enc[1:])[0])
         return res
 
     def generate_until(self, requests):
@@ -169,8 +187,6 @@ class CruxHFLM(LM):
             for t in reversed(range(self.diffusion_steps)):
                 timesteps = torch.full((B,), t, device=self.device, dtype=torch.long)
                 logits = self.model(current_ids, timesteps)
-
-                # Only update the generation region, keep context fixed
                 gen_logits = logits[:, context_len:]
 
                 if t > 0:
@@ -184,7 +200,6 @@ class CruxHFLM(LM):
                 current_ids = torch.cat(
                     [current_ids[:, :context_len], next_tokens], dim=1
                 )
-
         return current_ids
 
     def _denoise_step(self, noisy_ids, timestep):
@@ -235,7 +250,7 @@ def parse_args():
     parser.add_argument(
         "--tasks",
         type=str,
-        default="arc_easy,hellaswag,winogrande",  # Simplified default
+        default="arc_easy,hellaswag,winogrande,lambada_openai",
         help="Comma-separated list of evaluation tasks",
     )
     parser.add_argument(
@@ -243,6 +258,18 @@ def parse_args():
         type=int,
         default=None,
         help="Limit number of examples per task (for testing)",
+    )
+    parser.add_argument(
+        "--diffusion-blocks",
+        type=int,
+        default=100,
+        help="Number of validation blocks for diffusion-native metrics",
+    )
+    parser.add_argument(
+        "--diffusion-batch-size",
+        type=int,
+        default=8,
+        help="Batch size for diffusion-native metrics",
     )
     parser.add_argument(
         "--seed",
@@ -302,6 +329,26 @@ def parse_args():
         type=float,
         default=get_default("snr_max", section="model", default=9.0),
     )
+    parser.add_argument(
+        "--span-mask-prob",
+        type=float,
+        default=get_default("span_mask_prob", section="model", default=0.5),
+    )
+    parser.add_argument(
+        "--qk-norm",
+        action="store_true",
+        default=get_default("qk_norm", section="model", default=True),
+    )
+    parser.add_argument(
+        "--relu-squared",
+        action="store_true",
+        default=get_default("relu_squared", section="model", default=True),
+    )
+    parser.add_argument(
+        "--tied-value-skip",
+        action="store_true",
+        default=get_default("tied_value_skip", section="model", default=False),
+    )
 
     return parser.parse_args()
 
@@ -330,11 +377,8 @@ def main():
     from data import get_tokenizer
 
     tokenizer = get_tokenizer()
-
     vocab_size = len(tokenizer)
     print(f"\tVocab size: {vocab_size}")
-
-    # First load checkpoint to detect architecture
     print(f"\tLoading checkpoint {checkpoint_path.name} to detect architecture...")
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
@@ -343,11 +387,9 @@ def main():
     else:
         state_dict = checkpoint
 
-    # Detect if it's Heavy (has .layers. in keys), Light (has .shared_middle.), or Ablation (has .layers. but 4 of them)
     is_heavy = any("layers." in k for k in state_dict.keys())
 
     if is_heavy:
-        # Check if it's the 4-layer ablation or the 10-layer heavy
         import re
 
         layer_indices = [
@@ -390,9 +432,12 @@ def main():
         dropout=0.0,
         snr_min=args.snr_min,
         snr_max=args.snr_max,
+        span_mask_prob=args.span_mask_prob,
+        qk_norm=args.qk_norm,
+        relu_squared=args.relu_squared,
+        tied_value_skip=args.tied_value_skip,
     )
 
-    # Remove torch.compile artifacts if present
     cleaned_state_dict = {}
     for k, v in state_dict.items():
         if k.startswith("_orig_mod."):
@@ -425,10 +470,6 @@ def main():
     num_params = sum(p.numel() for p in model.parameters())
     print(f"\tParameters: {num_params:,}")
 
-    crux_hflm = CruxHFLM(
-        model=model, tokenizer=tokenizer, diffusion_steps=args.diffusion_steps
-    )
-
     tasks = [t.strip() for t in args.tasks.split(",")]
     print("\n[3/3] Running evaluation...")
     print(f"   Tasks: {', '.join(tasks)}")
@@ -436,34 +477,79 @@ def main():
         print(f"   Limit: {args.limit} examples per task")
     print()
 
-    results = simple_evaluate(
-        model=crux_hflm,
-        tasks=tasks,
-        num_fewshot=0,
-        batch_size=1,
-        device=device,
-        limit=args.limit,
-    )
+    def evaluate_with(scoring):
+        wrapper = CruxHFLM(
+            model=model,
+            tokenizer=tokenizer,
+            diffusion_steps=args.diffusion_steps,
+            scoring=scoring,
+        )
+        return simple_evaluate(
+            model=wrapper,
+            tasks=tasks,
+            num_fewshot=0,
+            batch_size=1,
+            device=device,
+            limit=args.limit,
+            use_cache=None,
+        )
 
-    print("\n" + "=" * 70)
-
+    results = evaluate_with("diffusion")
+    results_ar = evaluate_with("autoregressive")
     table = utils.make_table(results)
-    print(table)
+    table_ar = utils.make_table(results_ar)
 
-    results_path = output_dir / "bench_results.json"
-    table_path = output_dir / "bench_results_table.txt"
+    print("\n" + "=" * 70 + "\nDiffusion-scored (native):\n" + table)
+    print("\n" + "=" * 70 + "\nAutoregressive-scored (published-comparable protocol):\n" + table_ar)
 
-    import json
+    config = yaml.safe_load(Path(args.config).read_text()) if Path(args.config).exists() else {}
+    d_cfg, _ = config.get("data", {}), config.get("model", {})
+    from data import create_datasets
 
-    with open(results_path, "w") as f:
-        json.dump(results, f, indent=2)
+    _, val_dataset = create_datasets(
+        tokenizer=tokenizer,
+        data_path=d_cfg.get("path", "data/MiniPile_DensityTiny"),
+        seq_len=d_cfg.get("seq_len", 512),
+        hf_dataset_name=d_cfg.get(
+            "dataset", "Marcus2112/minipile_density-proportioned_tiny"
+        ),
+        streaming=d_cfg.get("streaming", False),
+        val_docs=d_cfg.get("val_docs", 500),
+    )
+    diff_metrics = diffusion_metrics(
+        model,
+        val_dataset,
+        max_blocks=args.diffusion_blocks,
+        batch_size=args.diffusion_batch_size,
+    )
+    diff_table = make_diffusion_table(diff_metrics)
+    print("\n" + "=" * 70 + "\nDiffusion-native metrics:\n" + diff_table)
 
-    with open(table_path, "w") as f:
-        f.write(table)
+    cloze_metrics = cloze_probe(
+        model,
+        val_dataset,
+        max_blocks=args.diffusion_blocks,
+        batch_size=args.diffusion_batch_size,
+    )
+    cloze_table = make_cloze_table(cloze_metrics)
+    print("\n" + "=" * 70 + "\nCloze / knowledge probe:\n" + cloze_table)
+
+    outputs = {
+        "bench_results.json": json.dumps(results, indent=2, default=json_default),
+        "bench_results_table.txt": table,
+        "bench_results_ar.json": json.dumps(results_ar, indent=2, default=json_default),
+        "bench_results_table_ar.txt": table_ar,
+        "diffusion_results.json": json.dumps(diff_metrics, indent=2),
+        "diffusion_results_table.txt": diff_table + "\n",
+        "cloze_results.json": json.dumps(cloze_metrics, indent=2),
+        "cloze_results_table.txt": cloze_table + "\n",
+    }
+    for name, content in outputs.items():
+        (output_dir / name).write_text(content)
 
     print("\n" + "=" * 70)
-    print(f"Results saved to: {results_path}")
-    print(f"Table saved to: {table_path}")
+    for name in outputs:
+        print(f"Saved {output_dir / name}")
     print("=" * 70)
 
 
