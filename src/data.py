@@ -3,7 +3,7 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 from datasets import load_dataset
 from transformers import AutoTokenizer, DataCollatorForLanguageModeling
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import DataLoader, DistributedSampler, IterableDataset
 
 
 def get_tokenizer() -> AutoTokenizer:
@@ -11,6 +11,35 @@ def get_tokenizer() -> AutoTokenizer:
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     return tokenizer
+
+
+class PackedStreamingDataset(IterableDataset):
+    def __init__(self, iterable, seq_len, eos_id, rank=0, world_size=1, max_blocks=None):
+        self.iterable = iterable
+        self.seq_len = seq_len
+        self.eos_id = eos_id
+        self.rank = rank
+        self.world_size = world_size
+        self.max_blocks = max_blocks
+
+    def set_shard(self, rank, world_size):
+        self.rank = rank
+        self.world_size = world_size
+
+    def __iter__(self):
+        buffer = []
+        block_idx = 0
+        for example in self.iterable:
+            buffer.extend(example["input_ids"])
+            buffer.append(self.eos_id)
+            while len(buffer) >= self.seq_len:
+                block = buffer[: self.seq_len]
+                del buffer[: self.seq_len]
+                if block_idx % self.world_size == self.rank:
+                    yield {"input_ids": block}
+                block_idx += 1
+                if self.max_blocks and block_idx >= self.max_blocks:
+                    return
 
 
 def download_dataset(
@@ -44,7 +73,32 @@ def create_datasets(
     data_path: str,
     seq_len: int = 512,
     hf_dataset_name: str = "Marcus2112/minipile_density-proportioned_pico",
+    streaming: bool = False,
+    val_docs: int = 500,
 ):
+    if streaming:
+        raw = load_dataset(hf_dataset_name, split="train", streaming=True)
+        columns = raw.column_names
+
+        def tokenize_stream(example):
+            return tokenizer(
+                example["text"],
+                truncation=True,
+                max_length=seq_len,
+            )
+
+        train_tok = raw.skip(val_docs).map(
+            tokenize_stream, batched=True, remove_columns=columns
+        )
+        val_tok = raw.take(val_docs).map(
+            tokenize_stream, batched=True, remove_columns=columns
+        )
+        eos_id = tokenizer.eos_token_id
+        return (
+            PackedStreamingDataset(train_tok, seq_len, eos_id),
+            PackedStreamingDataset(val_tok, seq_len, eos_id),
+        )
+
     down_dir = Path(data_path).parent
     target_folder = Path(data_path).name
     cache_folder = f"{target_folder}_Cache"
@@ -56,7 +110,6 @@ def create_datasets(
         repo_id=hf_dataset_name,
     )
 
-    # Parquet files
     dataset_format = "parquet"
     train_dataset = load_dataset(
         "parquet",
@@ -91,7 +144,6 @@ def create_datasets(
         tokenize, batched=True, remove_columns=val_dataset.column_names
     )
 
-    # Pack documents into fixed-length blocks
     eos_id = tokenizer.eos_token_id
 
     def pack(examples):
@@ -135,6 +187,16 @@ def create_dataloader(
     collator = DataCollatorForLanguageModeling(
         tokenizer=tokenizer, mlm=False, pad_to_multiple_of=8
     )
+
+    if isinstance(dataset, IterableDataset):
+        dataset.set_shard(rank, num_replicas)
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            num_workers=0,
+            pin_memory=True,
+            collate_fn=collator,
+        )
 
     sampler = DistributedSampler(
         dataset,
