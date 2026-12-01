@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import yaml
 import torch
@@ -12,39 +13,61 @@ from typing import Optional
 from torch.optim.lr_scheduler import _LRScheduler
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-try:
-    import wandb
-except ImportError:
-    class _NoWandB:
-        def init(self, *args, **kwargs):
-            pass
+import matplotlib
 
-        def log(self, *args, **kwargs):
-            pass
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
-        def finish(self, *args, **kwargs):
-            pass
-
-    wandb = _NoWandB()
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from eval_diffusion import causal_aux_loss
 
 from model import CautiousWeightDecay
 from data import get_tokenizer, create_datasets, create_dataloader
 from utils import save_checkpoint, load_checkpoint, set_seeds, count_params
 
+CAUSAL_AUX_INTERVAL = 10
+CAUSAL_AUX_WEIGHT = 0.03
+POLAR_COEFFS = [
+    (8.1566, -22.4833, 15.8788),
+    (4.0429, -2.8089, 0.5),
+    (3.8917, -2.7725, 0.5061),
+    (3.2858, -2.3681, 0.4645),
+    (2.3465, -1.7098, 0.4232),
+]
+
 
 @torch.compile
 def zeropower(grad_mat, steps=5, eps=1e-7):
-    # Orthogonalize G using iterative Newton's method
     shape = grad_mat.shape
     if len(shape) < 2:
         return grad_mat
     norm_mat = grad_mat.reshape(shape[0], -1)
-    if norm_mat.shape[0] > norm_mat.shape[1]:
+    transposed = norm_mat.shape[0] > norm_mat.shape[1]
+    if transposed:
         norm_mat = norm_mat.T
     norm_mat = norm_mat / (norm_mat.norm() + eps)
-    for _ in range(steps):
-        norm_mat = 1.5 * norm_mat - 0.5 * norm_mat @ norm_mat.T @ norm_mat
+    for a, b, c in POLAR_COEFFS[:steps]:
+        A = norm_mat @ norm_mat.T
+        norm_mat = a * norm_mat + (b * A + c * A @ A) @ norm_mat
+    if transposed:
+        norm_mat = norm_mat.T
     return norm_mat.reshape(shape)
+
+
+def save_loss_plots(output_dir: Path, train_history, val_history):
+    for name, history in [("train", train_history), ("val", val_history)]:
+        if not history:
+            continue
+        steps, losses = zip(*history)
+        fig, ax = plt.subplots(figsize=(10, 6))
+        ax.plot(steps, losses, linewidth=1)
+        ax.set_title(f"{name}/loss")
+        ax.set_xlabel("Step")
+        ax.set_ylabel("Loss")
+        ax.grid(True, alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(output_dir / f"{name}_loss.png", dpi=150)
+        plt.close(fig)
 
 
 class MuonCompositeOptimizer:
@@ -69,7 +92,7 @@ class MuonCompositeOptimizer:
             if p.ndim >= 2 and any(
                 k in name
                 for k in [
-                    "layer",   # layers.N, entry_layer, exit_layer
+                    "layer",  # layers.N, entry_layer, exit_layer
                     "middle",  # shared_middle (Light's looped core)
                     "recursive",
                     "diffusion_head",
@@ -88,7 +111,7 @@ class MuonCompositeOptimizer:
         }
 
         # SGD optim for Muon params (makes scaler.unscale_ work)
-        # Applied selectively to transformer layers, recursive layers, diffusion head
+        # Applied to transformer layers, recursive layers, diffusion head
         self.muon_optim_heavy = torch.optim.SGD(muon_params, lr=lr)
 
         # AdamW for biases, embeddings, layer norm
@@ -127,7 +150,7 @@ class MuonCompositeOptimizer:
             m = self.muon_optimizer["moment"][i]
             m.mul_(self.betas[0]).add_(p.grad, alpha=1.0 - self.betas[0])
             update = zeropower(m)
-            
+
             p.data.add_(
                 update,
                 alpha=-self.muon_optimizer["lr"]
@@ -136,9 +159,9 @@ class MuonCompositeOptimizer:
 
         # adamw step
         self.adamw_optim_util.step()
+
         # cautious wd
         all_params, all_grads, all_updates = [], [], []
-        
         for p in self.wd_params:
             if p.grad is not None:
                 all_params.append(p)
@@ -204,14 +227,12 @@ class SchedulerWithMinLR(_LRScheduler):
         self._step_count += 1
         factor = self.get_lr() / self.base_muon_lr if self.base_muon_lr > 0 else 1.0
 
-        # update AdamW LR
+        # update adamw lr
         for param_group in self.adamw_optimizer.param_groups:
             param_group["lr"] = self.base_adamw_lr * factor
 
-        # update Muon LRs
+        # update muon lrs
         self.muon_optim["lr"] = self.base_muon_lr * factor
-        # update as well for unscale_ consistency (though speed doesn't matter)
-        # self.muon_optim.param_groups[0]['lr'] = self.muon_optim['lr']
 
     def state_dict(self):
         return {"_step_count": self._step_count}
@@ -233,7 +254,6 @@ def get_world_size() -> int:
 
 
 def setup_distributed(local_rank: int):
-    # Check if we're in a distributed environment (torchrun sets these)
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         dist.init_process_group(backend="nccl")
         torch.cuda.set_device(local_rank)
@@ -294,22 +314,33 @@ def train(
             print(f"Resumed from step {start_step}")
 
     log_dir = Path(output_dir) / "logs"
+    metrics_path = log_dir / "metrics.jsonl"
+    train_history, val_history = [], []
     if is_main_rank(rank):
         log_dir.mkdir(exist_ok=True, parents=True)
+        if not resume_from and metrics_path.exists():
+            metrics_path.unlink()  # fresh run: don't mix curves with a previous one
+        if metrics_path.exists():
+            for line in metrics_path.read_text().splitlines():
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "train_loss" in entry:
+                    train_history.append((entry["step"], entry["train_loss"]))
+                elif "val_loss" in entry:
+                    val_history.append((entry["step"], entry["val_loss"]))
 
     use_amp_training = use_amp and torch.cuda.is_available()
-    autocast_dtype = (
-        torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    )
-    
+    autocast_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
     use_scaler = use_amp_training and autocast_dtype == torch.float16
     scaler = torch.amp.GradScaler(enabled=use_scaler)
 
     if is_main_rank(rank):
         if use_amp_training:
             print(
-                f"\tUsing AMP with dtype: {autocast_dtype} "
-                f"(GradScaler: {use_scaler})"
+                f"\tUsing AMP with dtype: {autocast_dtype} (GradScaler: {use_scaler})"
             )
         print(f"\tGradient accumulation steps: {grad_accum_steps}")
         print(
@@ -321,6 +352,8 @@ def train(
 
     train_iter = iter(train_loader)
     loss_accum = 0.0
+    aux_accum = 0.0
+    aux_count = 0
     micro_step = 0
     best_val_loss = float("inf")
 
@@ -340,10 +373,20 @@ def train(
         with torch.amp.autocast(
             device_type="cuda", dtype=autocast_dtype, enabled=use_amp_training
         ):
-            loss = model_to_call.diffusion_loss(input_ids) / grad_accum_steps
+            diff_loss = model_to_call.diffusion_loss(input_ids)
+            loss = diff_loss / grad_accum_steps
+            aux_value = None
+            if micro_step % CAUSAL_AUX_INTERVAL == 0:
+                aux = causal_aux_loss(model_to_call, input_ids)
+                if aux is not None:
+                    aux_value = aux.item()
+                    loss = loss + CAUSAL_AUX_WEIGHT * aux / grad_accum_steps
 
         (scaler.scale(loss) if use_scaler else loss).backward()
-        loss_accum += loss.item() * grad_accum_steps
+        loss_accum += diff_loss.item()
+        if aux_value is not None:
+            aux_accum += aux_value
+            aux_count += 1
         micro_step += 1
 
         # step only every grad_accum_steps
@@ -352,22 +395,7 @@ def train(
                 scaler.unscale_(optimizer.adamw_optim_util)
                 scaler.unscale_(optimizer.muon_optim_heavy)
 
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-
-            # derive debug metrics before zero_grad
-            rec_norm = 0.0
-            embed_norm = 0.0
-            if is_main_rank(rank):
-                with torch.no_grad():
-                    for p in model_to_call.recursive.parameters():
-                        if p.grad is not None:
-                            rec_norm += p.grad.norm(2).item() ** 2
-                    rec_norm = rec_norm**0.5
-
-                    for p in model_to_call.token_embedding.parameters():
-                        if p.grad is not None:
-                            embed_norm += p.grad.norm(2).item() ** 2
-                    embed_norm = embed_norm**0.5
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
 
             # composite optimizer step
             if use_scaler:
@@ -379,25 +407,18 @@ def train(
             optimizer.zero_grad()
 
             if is_main_rank(rank):
-                wandb.log(
-                    {
-                        "train/loss": loss_accum / grad_accum_steps,
-                        "train/lr_weight": optimizer.muon_optimizer["lr"],
-                        "train/lr_norm": optimizer.adamw_optim_util.param_groups[0][
-                            "lr"
-                        ],
-                        "train/grad_norm": grad_norm.item()
-                        if isinstance(grad_norm, torch.Tensor)
-                        else grad_norm,
-                        "train/grad_norm_recursive": rec_norm,
-                        "train/grad_norm_embed": embed_norm,
-                    },
-                    step=step,
-                )
+                train_loss = loss_accum / grad_accum_steps
+                entry = {"step": step, "train_loss": train_loss}
+                if aux_count:
+                    entry["train_aux_loss"] = aux_accum / aux_count
+                train_history.append((step, train_loss))
+                with open(metrics_path, "a") as f:
+                    f.write(json.dumps(entry) + "\n")
 
             loss_accum = 0.0
+            aux_accum = 0.0
+            aux_count = 0
 
-        # if eval_interval is met... evaluate
         if step % eval_interval == 0 and val_loader is not None:
             if world_size > 1:
                 dist.barrier()
@@ -407,14 +428,6 @@ def train(
             )
 
             if is_main_rank(rank):
-                wandb.log(
-                    {
-                        "val/loss": val_loss,
-                        "val/perplexity": val_perplexity,
-                    },
-                    step=step,
-                )
-
                 pbar.write(
                     f"Step {step}: val_loss={val_loss:.4f}, val_perplexity={val_perplexity:.2f}"
                 )
@@ -424,9 +437,11 @@ def train(
                     "val_loss": val_loss,
                     "val_perplexity": val_perplexity,
                 }
-
-                with open(log_dir / "metrics.jsonl", "a") as f:
+                val_history.append((step, val_loss))
+                with open(metrics_path, "a") as f:
                     f.write(json.dumps(val_entry) + "\n")
+
+                save_loss_plots(Path(output_dir), train_history, val_history)
 
             # Keep only best checkpoint as per val loss
             if is_main_rank(rank) and val_loss < best_val_loss:
@@ -446,15 +461,12 @@ def train(
 
     if is_main_rank(rank):
         save_path = Path(output_dir) / "final.pt"
-        # unwrap DDP model, then save
         model_to_save = model.module if isinstance(model, DDP) else model
         save_checkpoint(model_to_save, optimizer, scheduler, num_steps, save_path)
-
-        with open(log_dir / "metrics.jsonl", "a") as f:
+        with open(metrics_path, "a") as f:
             json.dump({"training_complete": True, "final_step": num_steps}, f)
             f.write("\n")
-
-    wandb.finish()
+        save_loss_plots(Path(output_dir), train_history, val_history)
 
 
 def evaluate(
@@ -464,7 +476,6 @@ def evaluate(
     total_loss = 0.0
     total_tokens = 0
 
-    # access underlying model if DDP-wrapped
     model_to_call = model.module if isinstance(model, DDP) else model
 
     cpu_rng = torch.get_rng_state()
@@ -487,13 +498,10 @@ def evaluate(
     torch.set_rng_state(cpu_rng)
 
     if world_size > 1:
-        # convert to tensors to go through distributed reduction
         total_loss_tensor = torch.tensor(total_loss, device=device)
         total_tokens_tensor = torch.tensor(total_tokens, device=device)
-
         dist.all_reduce(total_loss_tensor, op=dist.ReduceOp.SUM)
         dist.all_reduce(total_tokens_tensor, op=dist.ReduceOp.SUM)
-
         total_loss = total_loss_tensor.item()
         total_tokens = total_tokens_tensor.item()
 
@@ -549,6 +557,18 @@ if __name__ == "__main__":
         type=str,
         default=get_default("dataset", section="data"),
         help="HuggingFace dataset name",
+    )
+    parser.add_argument(
+        "--streaming",
+        action="store_true",
+        default=get_default("streaming", section="data") or False,
+        help="Stream the dataset instead of downloading it to disk",
+    )
+    parser.add_argument(
+        "--val-docs",
+        type=int,
+        default=get_default("val_docs", section="data") or 500,
+        help="Documents held out for validation when streaming",
     )
     parser.add_argument(
         "--output-dir",
@@ -736,6 +756,30 @@ if __name__ == "__main__":
         default=get_default("use_mask_token", section="model") or False,
         help="Use a dedicated mask token instead of random tokens during noising",
     )
+    parser.add_argument(
+        "--span-mask-prob",
+        type=float,
+        default=get_default("span_mask_prob", section="model") or 0.5,
+        help="Probability of replacing token masking with a contiguous span",
+    )
+    parser.add_argument(
+        "--qk-norm",
+        action="store_true",
+        default=get_default("qk_norm", section="model") or False,
+        help="RMSNorm q and k before attention",
+    )
+    parser.add_argument(
+        "--relu-squared",
+        action="store_true",
+        default=get_default("relu_squared", section="model") or False,
+        help="Use ReLU^2 instead of GELU in the FFN",
+    )
+    parser.add_argument(
+        "--tied-value-skip",
+        action="store_true",
+        default=get_default("tied_value_skip", section="model") or False,
+        help="Gate token embeddings into each looped pass (Light only)",
+    )
 
     args = parser.parse_args()
 
@@ -744,14 +788,12 @@ if __name__ == "__main__":
     if args.local_rank == 0:
         output_dir.mkdir(exist_ok=True, parents=True)
 
-    # Setup distributed training
     is_distributed = setup_distributed(args.local_rank)
 
     if is_distributed:
         rank = get_rank()
         world_size = get_world_size()
     else:
-        # Single GPU mode
         rank = 0
         world_size = 1
         if torch.cuda.is_available():
@@ -784,6 +826,10 @@ if __name__ == "__main__":
         diffusion_steps=args.diffusion_steps,
         snr_min=args.snr_min,
         snr_max=args.snr_max,
+        span_mask_prob=args.span_mask_prob,
+        qk_norm=args.qk_norm,
+        relu_squared=args.relu_squared,
+        tied_value_skip=args.tied_value_skip,
     )
 
     if is_main_rank(rank):
@@ -802,17 +848,20 @@ if __name__ == "__main__":
 
     if is_main_rank(rank):
         print("Loading datasets...")
+
     train_dataset, val_dataset = create_datasets(
         tokenizer=tokenizer,
         data_path=args.data_path,
         seq_len=args.seq_len,
         hf_dataset_name=args.dataset,
+        streaming=args.streaming,
+        val_docs=args.val_docs,
     )
+
     if is_main_rank(rank):
         print(f"Train samples: {len(train_dataset)}")
         print(f"Validation samples: {len(val_dataset)}")
 
-    # Pass rank and world_size to dataloader
     train_loader = create_dataloader(
         dataset=train_dataset,
         tokenizer=tokenizer,
@@ -834,22 +883,6 @@ if __name__ == "__main__":
         print("Configuration:")
         for arg in vars(args):
             print(f"\t{arg}: {getattr(args, arg)}")
-
-    wandb.init(
-        project="crux-diffusion-lm",
-        name=f"{args.architecture}-{Path(args.config).stem}",
-        config={
-            "model": "BlockDiffusionTransformer",
-            "learning_rate": args.learning_rate,
-            "min_lr_ratio": args.min_lr_ratio,
-            "warmup_steps": args.warmup_steps,
-            "batch_size": args.batch_size,
-            "grad_clip": args.grad_clip,
-            "diffusion_steps": args.diffusion_steps,
-            "snr_min": args.snr_min,
-            "snr_max": args.snr_max,
-        },
-    )
 
     train(
         model=model,
@@ -876,10 +909,12 @@ if __name__ == "__main__":
 
     cleanup_distributed()
 
+
+#####
 # conda create --name crux python=3.11 -y
 # conda activate crux
 # pip install -r requirements.txt
-
+#####
 # Single GPU (plain python):
 # CUDA_VISIBLE_DEVICES=2 python src/train.py
 # Multi-GPU with torchrun:
@@ -889,10 +924,11 @@ if __name__ == "__main__":
 # To see detailed error traces with torchrun, set:
 # export TORCH_DISTRIBUTED_DEBUG=DETAIL
 # or use: TORCH_DISTRIBUTED_DEBUG=DETAIL torchrun --nproc_per_node=4 train.py
-
+#####
 # tmux new -s crux
 # conda activate crux
 # Detach from tmux session: Ctrl-b followed by d
 # Reattach to tmux session: tmux attach -t crux
 # tmux list-sessions
 # tmux kill-session -t crux
+#####
