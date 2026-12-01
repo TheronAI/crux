@@ -4,6 +4,7 @@ import torch.nn as nn
 
 from typing import Optional
 from torch.utils.checkpoint import checkpoint
+from utils import diffusion_noising, RMSNorm, ReLUSquared
 
 
 class CautiousWeightDecay:
@@ -15,27 +16,31 @@ class CautiousWeightDecay:
             if param.ndim < 2:
                 continue
             mask = (update * param > 0).float()
-            # lr scales weight decay
             param.data.mul_(1 - self.weight_decay * lr * mask)
 
 
 class BlockDiffusionAttention(nn.Module):
     def __init__(
-        self, hidden_size: int, num_heads: int, block_size: int, dropout: float = 0.1
+        self,
+        hidden_size: int,
+        num_heads: int,
+        block_size: int,
+        dropout: float = 0.1,
+        qk_norm: bool = True,
     ):
         super().__init__()
-        self.num_heads = num_heads  # Attn head count
-        self.block_size = block_size  # Size of blocks for block-wise attn
-        self.head_dim = hidden_size // num_heads  # Partial dimension per head
-
+        self.num_heads = num_heads
+        self.block_size = block_size
+        self.head_dim = hidden_size // num_heads
         self.q_proj = nn.Linear(hidden_size, hidden_size)
         self.k_proj = nn.Linear(hidden_size, hidden_size)
         self.v_proj = nn.Linear(hidden_size, hidden_size)
         self.fin_proj = nn.Linear(hidden_size, hidden_size)
         self.dropout = nn.Dropout(dropout)
+        self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
 
     def create_vectorized_mask(self, q_len: int, k_len: int, device: torch.device):
-        # Bidirectional attention, see the whole noisy sequence
         return torch.ones(q_len, k_len, device=device, dtype=torch.bool)
 
     def forward(self, x, context=None):
@@ -58,15 +63,19 @@ class BlockDiffusionAttention(nn.Module):
                 .view(B, total_L, self.num_heads, self.head_dim)
                 .transpose(1, 2)
             )
-            # Full bidirectional attention needs no mask; letting SDPA use a
-            # flash kernel avoids materialising a B*H*L^2 all-ones mask.
+            if self.q_norm is not None:
+                q, k = self.q_norm(q), self.k_norm(k)
             attn_mask = None
         else:
             q = self.q_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
             k = self.k_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
             v = self.v_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+            if self.q_norm is not None:
+                q, k = self.q_norm(q), self.k_norm(k)
             causal = torch.tril(torch.ones(L, L, device=x.device, dtype=torch.bool))
-            attn_mask = causal.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, -1, -1)
+            attn_mask = (
+                causal.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, -1, -1)
+            )
 
         out = torch.nn.functional.scaled_dot_product_attention(
             q,
@@ -91,14 +100,12 @@ class RecursiveProcessing(nn.Module):
         self.agg = nn.Linear(hidden_size * 2, hidden_size)
         self.ln = nn.LayerNorm(hidden_size)
         self.time_gate = nn.Linear(hidden_size, hidden_size)
-        # sigmoid(-4) ~ 0.018 made the recursive branch a near-identity no-op.
         self.beta = nn.Parameter(torch.zeros(1))
 
     def forward(self, x, context, t_emb: Optional[torch.Tensor] = None):
         res = x
         beta_mod = 1.0
         if t_emb is not None:
-            # sigmoid(0) ~ 0.5 would halve the branch gain again at init.
             beta_mod = 2.0 * torch.sigmoid(self.time_gate(t_emb)).unsqueeze(1)
 
         for _ in range(self.depth):
@@ -108,9 +115,6 @@ class RecursiveProcessing(nn.Module):
             x = self.agg(torch.cat([g * transformed + (1 - g) * x, context], dim=-1))
 
         beta = torch.sigmoid(self.beta) * beta_mod
-
-        # Normalize only the recurrent branch; normalizing the whole residual
-        # after every outer loop erases accumulated depth.
         branch = self.ln(x)
         return (res + beta * branch) / (1.0 + beta)
 
@@ -123,14 +127,18 @@ class TransformerLayer(nn.Module):
         num_heads: int,
         block_size: int,
         dropout: float = 0.1,
+        qk_norm: bool = True,
+        relu_squared: bool = True,
     ):
         super().__init__()
         self.ln1 = nn.LayerNorm(hidden_size)
-        self.attn = BlockDiffusionAttention(hidden_size, num_heads, block_size, dropout)
+        self.attn = BlockDiffusionAttention(
+            hidden_size, num_heads, block_size, dropout, qk_norm=qk_norm
+        )
         self.ln2 = nn.LayerNorm(hidden_size)
         self.ffn = nn.Sequential(
             nn.Linear(hidden_size, intermediate_size),
-            nn.GELU(),
+            ReLUSquared() if relu_squared else nn.GELU(),
             nn.Linear(intermediate_size, hidden_size),
         )
         self.dropout = nn.Dropout(dropout)
@@ -167,19 +175,23 @@ class Crux(nn.Module):
         recursive_depth: int = 4,
         num_middle_loops: int = 8,
         gradient_checkpointing: bool = False,
+        span_mask_prob: float = 0.5,
+        qk_norm: bool = True,
+        relu_squared: bool = True,
+        tied_value_skip: bool = True,
     ):
         super().__init__()
 
         self.vocab_size = vocab_size
         self.gradient_checkpointing = gradient_checkpointing
+        self.span_mask_prob = span_mask_prob
+        self.tied_value_skip = tied_value_skip
         self.use_mask_token = use_mask_token
         self.mask_token_id = vocab_size if use_mask_token else None
         self.actual_vocab_size = vocab_size + 1 if use_mask_token else vocab_size
-
         self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.diffusion_steps = diffusion_steps
-
         self.token_embedding = nn.Embedding(self.actual_vocab_size, hidden_size)
         self.positional_embedding = nn.Embedding(max_seq_len, hidden_size)
 
@@ -191,17 +203,21 @@ class Crux(nn.Module):
 
         self.attention_sinks = nn.Parameter(torch.zeros(4, hidden_size))
 
-        # Looped-Core Architecture: Entry, Shared Middle, and Exit
-        self.entry_layer = TransformerLayer(
-            hidden_size, intermediate_size, num_heads, 64, dropout
+        layer_kwargs = dict(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_heads=num_heads,
+            block_size=64,
+            dropout=dropout,
+            qk_norm=qk_norm,
+            relu_squared=relu_squared,
         )
-        self.shared_middle = TransformerLayer(
-            hidden_size, intermediate_size, num_heads, 64, dropout
-        )
-        self.exit_layer = TransformerLayer(
-            hidden_size, intermediate_size, num_heads, 64, dropout
-        )
-        self.num_middle_loops = num_middle_loops  # Configurable outer loops
+        self.entry_layer = TransformerLayer(**layer_kwargs)
+        self.shared_middle = TransformerLayer(**layer_kwargs)
+        self.exit_layer = TransformerLayer(**layer_kwargs)
+        self.value_skip_gate = nn.Parameter(torch.zeros(1))
+        self.num_middle_loops = num_middle_loops
+        self.loop_embedding = nn.Embedding(num_middle_loops, hidden_size)
 
         self.recursive = RecursiveProcessing(hidden_size, depth=recursive_depth)
         self.output_norm = nn.LayerNorm(hidden_size)
@@ -230,19 +246,16 @@ class Crux(nn.Module):
         self._init_weights()
 
     def _init_weights(self):
-        # Embeddings - use smaller std for stability
         nn.init.normal_(self.token_embedding.weight, std=0.02)
         nn.init.normal_(self.positional_embedding.weight, std=0.02)
+        nn.init.normal_(self.loop_embedding.weight, std=0.02)
         nn.init.normal_(self.attention_sinks, std=0.02)
-
-        # Time embedding
         nn.init.normal_(self.time_embed[0].weight, std=0.02)
         nn.init.zeros_(self.time_embed[0].bias)
         nn.init.normal_(self.time_embed[2].weight, std=0.02 / 2)
         nn.init.zeros_(self.time_embed[2].bias)
 
-        # Transformer layers (Sandwich: Entry, Shared Middle, Exit)
-        for name, layer in [
+        for _, layer in [
             ("entry", self.entry_layer),
             ("shared", self.shared_middle),
             ("exit", self.exit_layer),
@@ -285,12 +298,10 @@ class Crux(nn.Module):
         nn.init.ones_(self.output_norm.weight)
         nn.init.zeros_(self.output_norm.bias)
 
-        # Diffusion head - smaller init
+        # Diffusion head
         nn.init.normal_(self.diffusion_head[0].weight, std=0.02)
         nn.init.zeros_(self.diffusion_head[0].bias)
-        nn.init.normal_(
-            self.diffusion_head[2].weight, std=0.01
-        )  # Even smaller for final layer
+        nn.init.normal_(self.diffusion_head[2].weight, std=0.01)
         nn.init.zeros_(self.diffusion_head[2].bias)
 
         # Adapter
@@ -323,7 +334,8 @@ class Crux(nn.Module):
         self, input_ids: torch.Tensor, timesteps: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         B, L = input_ids.shape
-        x = self.token_embedding(input_ids)
+        token_emb = self.token_embedding(input_ids)
+        x = token_emb
         x = x + self.positional_embedding(torch.arange(L, device=x.device).unsqueeze(0))
 
         if timesteps is not None:
@@ -334,6 +346,11 @@ class Crux(nn.Module):
 
         sinks = self.attention_sinks.unsqueeze(0).expand(B, -1, -1)
         x = torch.cat([sinks, x], dim=1)
+        value_skip = (
+            torch.cat([sinks.new_zeros(B, 4, self.hidden_size), token_emb], dim=1)
+            if self.tied_value_skip
+            else None
+        )
 
         context = x.clone()
 
@@ -343,22 +360,28 @@ class Crux(nn.Module):
         else:
             x, context = self.entry_layer(x, context)
 
-        # 2. Looped Middle Block (8 passes)
-        for _ in range(self.num_middle_loops):
+        # 2. Looped Middle Block
+        for i in range(self.num_middle_loops):
+            loop_emb = self.loop_embedding.weight[i].to(x.dtype).unsqueeze(0)
+            context_step = context + loop_emb
             if self.gradient_checkpointing and self.training:
                 x, context = checkpoint(
-                    self.shared_middle, x, context, use_reentrant=False
+                    self.shared_middle, x, context_step, use_reentrant=False
                 )
             else:
-                x, context = self.shared_middle(x, context)
+                x, context = self.shared_middle(x, context_step)
+            # Keep persistent context stream free of the loop marker
+            context = context - loop_emb
 
             # Recursive processing nested inside the loop
             processed_rec = self.recursive(
                 x[:, 4:], context[:, 4:], t_emb=t_emb if timesteps is not None else None
             )
             # Keep context on its own trajectory: resetting it to x made the
-            # gated recursion see a duplicate of its own input.
+            # gated recursion see a duplicate of its own input
             x = torch.cat([x[:, :4], processed_rec], dim=1)
+            if value_skip is not None:
+                x = x + self.value_skip_gate.to(x.dtype) * value_skip
 
         # 3. Exit Layer
         if self.gradient_checkpointing and self.training:
@@ -383,24 +406,33 @@ class Crux(nn.Module):
 
     def get_colbert_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         B, L = input_ids.shape
-        x = self.token_embedding(input_ids)
+        token_emb = self.token_embedding(input_ids)
+        x = token_emb
         x = x + self.positional_embedding(torch.arange(L, device=x.device).unsqueeze(0))
         sinks = self.attention_sinks.unsqueeze(0).expand(B, -1, -1)
         x = torch.cat([sinks, x], dim=1)
+        value_skip = (
+            torch.cat([sinks.new_zeros(B, 4, self.hidden_size), token_emb], dim=1)
+            if self.tied_value_skip
+            else None
+        )
         context = x.clone()
 
         # 1. Entry
         x, context = self.entry_layer(x, context)
 
         # 2. Looped Middle
-        for _ in range(self.num_middle_loops):
-            x, context = self.shared_middle(x, context)
+        for i in range(self.num_middle_loops):
+            loop_emb = self.loop_embedding.weight[i].to(x.dtype).unsqueeze(0)
+            x, context = self.shared_middle(x, context + loop_emb)
+            context = context - loop_emb
             processed_rec = self.recursive(x[:, 4:], context[:, 4:], t_emb=None)
             x = torch.cat([x[:, :4], processed_rec], dim=1)
+            if value_skip is not None:
+                x = x + self.value_skip_gate.to(x.dtype) * value_skip
 
         # 3. Exit
         x, context = self.exit_layer(x, context)
-
         embs = self.colbert_head(x[:, 4:])
         return torch.nn.functional.normalize(embs, p=2, dim=-1)
 
@@ -409,28 +441,27 @@ class Crux(nn.Module):
         device = clean_ids.device
 
         timesteps = torch.randint(0, self.diffusion_steps, (B,), device=device)
-        mask_prob = 1.0 - self.alphas_cumprod[timesteps].view(B, 1)
-
-        if self.use_mask_token:
-            mask = torch.bernoulli(mask_prob.expand(B, L)).bool()
-            noisy_ids = torch.where(mask, self.mask_token_id, clean_ids)
-        else:
-            random_tokens = torch.randint(0, self.vocab_size, (B, L), device=device)
-            mask = torch.bernoulli(mask_prob.expand(B, L)).bool()
-            noisy_ids = torch.where(mask, random_tokens, clean_ids)
+        noisy_ids, mask = diffusion_noising(
+            clean_ids,
+            self.alphas_cumprod,
+            timesteps,
+            mask_token_id=self.mask_token_id,
+            vocab_size=self.vocab_size,
+            span_prob=self.span_mask_prob,
+        )
 
         hidden = self.backbone(noisy_ids, timesteps)
         logits = nn.functional.linear(
             hidden, self.token_embedding.weight[: self.vocab_size]
         )
-        # Supervise every position. Clean positions carry the identity-copy
-        # signal that teaches the stack to preserve information; masked
-        # positions then learn to reconstruct from that preserved context.
-        return nn.functional.cross_entropy(
+        per_token = nn.functional.cross_entropy(
             logits.reshape(-1, self.vocab_size),
             clean_ids.reshape(-1),
-            label_smoothing=0.05,
-        )
+            reduction="none",
+            label_smoothing=0.01,
+        ).view(B, L)
+        weights = torch.where(mask, 2.0, 1.0)
+        return (per_token * weights).sum() / weights.sum()
 
 
 if __name__ == "__main__":
